@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 
 import vectorbt as vbt
-from tests.utils import record_arrays_close
+from tests.utils import SIZE_GRANULARITY_CASES, integer_diff, record_arrays_close
 from vectorbt import _engine
 from vectorbt.generic.enums import drawdown_dt, range_dt
 from vectorbt.generic import dispatch, nb
@@ -30,6 +30,34 @@ def teardown_module():
 
 class TestEngineResolution:
     @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32, np.uint64])
+    @pytest.mark.parametrize("close_dtype", [np.float64, np.uint64])
+    def test_obv_integer_fallback(self, dtype, close_dtype):
+        # The integer-price variant also challenges direction after float64 would erase unit gaps.
+        close = np.array([[2, 1], [1, 3], [3, 2]], dtype=close_dtype)
+        if close_dtype == np.uint64:
+            close += np.uint64(2**63)
+        volume = np.array([[10, 10], [20, 20], [30, 30]], dtype=dtype)
+        close_before, volume_before = close.copy(), volume.copy()
+        expected_dtype = np.promote_types(np.dtype(dtype), np.dtype(int))
+        expected = np.array([[10, 10], [-10, 30], [20, 0]], dtype=expected_dtype)
+        index = pd.date_range("2024-01-01", periods=3, tz="UTC", name="bar")
+        columns = pd.Index(["a", "b"], name="asset")
+        assert not _engine.array_compatible_with_rust(volume).supported
+        # Automatic selection must keep the exact integer path, including when Rust is installed.
+        for engine in ("numba", "auto"):
+            actual = indicator_dispatch.obv_custom(close, volume, engine=engine)
+            np.testing.assert_array_equal(actual, expected)
+            assert actual.dtype == expected_dtype
+            obj = vbt.OBV.run(
+                pd.DataFrame(close, index=index, columns=columns),
+                pd.DataFrame(volume, index=index, columns=columns),
+                engine=engine,
+            )
+            pd.testing.assert_frame_equal(obj.obv, pd.DataFrame(expected, index=index, columns=columns))
+        np.testing.assert_array_equal(close, close_before)
+        np.testing.assert_array_equal(volume, volume_before)
+
+    @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32, np.uint64])
     def test_true_range_unsigned_fallback(self, dtype):
         high = np.array([105, 95, 109], dtype=dtype)[:, None]
         low = np.array([95, 90, 100], dtype=dtype)[:, None]
@@ -53,11 +81,7 @@ class TestEngineResolution:
     def test_diff_narrow_integer_fallback(self, dtype, n):
         limits = np.iinfo(dtype)
         values = np.array([[limits.max, limits.min], [0, 1], [limits.min, limits.max]], dtype=dtype)
-        expected = np.full(values.shape, np.nan)
-        for row in range(len(values)):
-            if 0 <= row - n < len(values):
-                for col in range(values.shape[1]):
-                    expected[row, col] = int(values[row, col]) - int(values[row - n, col])
+        expected = integer_diff(values, n)
 
         # Integers remain unsupported by Rust: auto must reach the corrected Numba path.
         assert not _engine.array_compatible_with_rust(values).supported
@@ -288,6 +312,23 @@ class TestEngineResolution:
         with pytest.raises(ValueError, match="not implemented for `rolling_martin_ratio`"):
             returns_dispatch.rolling_martin_ratio(arr, 2, None, 365.0, 0.0, engine="rust")
         assert returns_dispatch.martin_ratio(arr, 365.0, 0.0, engine="auto").shape == (1,)
+
+    @pytest.mark.parametrize(
+        "name,args,expected_shape",
+        [
+            ("pain_index", (), (1,)),
+            ("rolling_pain_index", (2, None), (3, 1)),
+            ("pain_ratio", (365.0, 0.0), (1,)),
+            ("rolling_pain_ratio", (2, None, 365.0, 0.0), (3, 1)),
+        ],
+    )
+    def test_pain_reject_explicit_rust(self, monkeypatch, name, args, expected_shape):
+        monkeypatch.setattr(_engine, "is_rust_available", lambda: True)
+        arr = np.array([[0.01], [-0.02], [0.03]])
+        func = getattr(returns_dispatch, name)
+        with pytest.raises(ValueError, match=f"not implemented for `{name}`"):
+            func(arr, *args, engine="rust")
+        assert func(arr, *args, engine="auto").shape == expected_shape
 
     @pytest.mark.skipif(not _engine.is_rust_available(), reason="vectorbt-rust is not installed or version-compatible")
     def test_rust_accepts_safe_cast_arrays(self):
@@ -1414,6 +1455,14 @@ class TestSignalsRustParity:
 
 @pytest.mark.skipif(not _engine.is_rust_available(), reason="vectorbt-rust is not installed or version-compatible")
 class TestIndicatorRustParity:
+    @pytest.mark.parametrize("dtype", [np.uint8, np.uint16, np.uint32, np.uint64])
+    def test_obv_integer_rejected(self, dtype):
+        # Keep explicit Rust calls separate so conftest cannot skip the core fallback regressions.
+        close = np.array([2.0, 1.0, 3.0])[:, None]
+        volume = np.array([10, 20, 30], dtype=dtype)[:, None]
+        with pytest.raises(ValueError, match="cannot be safely cast"):
+            indicator_dispatch.obv_custom(close, volume, engine="rust")
+
     @pytest.mark.parametrize("dtype", [np.float32, np.float64])
     @pytest.mark.parametrize("layout", ["C", "F", "strided"])
     def test_obv_flat_close(self, dtype, layout):
@@ -2158,6 +2207,48 @@ class TestPortfolioRustParity:
         record_arrays_close(pf_rust.log_records, pf_numba.log_records)
         pd.testing.assert_series_equal(pf_rust.init_cash, pf_numba.init_cash)
 
+    def test_from_orders_fractional_size_granularity_parity(self):
+        price = pd.Series([10.0, 10.0, 10.0, 10.0, 10.0])
+        size = pd.Series([1.0, -1.0, 0.9, -0.9, np.inf])
+        for size_granularity in (0.1, 0.01, 0.001):
+            kwargs = dict(close=price, size=size, direction="both", size_granularity=size_granularity)
+            pf_numba = vbt.Portfolio.from_orders(engine="numba", **kwargs)
+            pf_rust = vbt.Portfolio.from_orders(engine="rust", **kwargs)
+            record_arrays_close(pf_rust.order_records, pf_numba.order_records)
+
+    def test_from_orders_size_granularity_lot_boundary_parity(self):
+        price = pd.Series([10.0, 10.0])
+        for size_granularity in (0.1, 0.01, 0.001):
+            lots = np.arange(1, 1001) * size_granularity
+            size = pd.DataFrame([lots, np.full(lots.shape, -np.inf)])
+            kwargs = dict(
+                close=price, size=size, direction="longonly", size_granularity=size_granularity, init_cash=1e6
+            )
+            pf_numba = vbt.Portfolio.from_orders(engine="numba", **kwargs)
+            pf_rust = vbt.Portfolio.from_orders(engine="rust", **kwargs)
+            record_arrays_close(pf_rust.order_records, pf_numba.order_records)
+            for pf in (pf_numba, pf_rust):
+                records = pf.order_records
+                np.testing.assert_allclose(records["size"][records["side"] == 0], lots)
+                np.testing.assert_allclose(records["size"][records["side"] == 1], lots)
+                np.testing.assert_array_equal(pf.assets().iloc[-1].values, 0.0)
+
+    def test_from_orders_size_granularity_rounding_bound_parity(self):
+        # Only floating-point rounding reaches the next lot, at any lot count; a real shortfall is floored
+        cases = SIZE_GRANULARITY_CASES
+        price = pd.Series([10.0, 10.0])
+        size = pd.DataFrame([[c[0] for c in cases], [np.nan] * len(cases)])
+        size_granularity = np.array([[c[1] for c in cases]])
+        expected = np.array([c[2] for c in cases])
+        kwargs = dict(close=price, size=size, size_granularity=size_granularity, init_cash=1e6)
+        pf_numba = vbt.Portfolio.from_orders(engine="numba", **kwargs)
+        pf_rust = vbt.Portfolio.from_orders(engine="rust", **kwargs)
+        for pf in (pf_numba, pf_rust):
+            records = pf.order_records
+            filled = np.full(len(cases), np.nan)
+            filled[records["col"]] = records["size"]
+            np.testing.assert_array_equal(filled, expected)
+
     def test_from_orders_error_parity(self):
         price = pd.Series([1.0, 2.0, 3.0, 4.0, 5.0])
         size = pd.Series([1.0, -1.0, np.nan, 1.0, -1.0])
@@ -2594,6 +2685,14 @@ class TestPortfolioRustParity:
         ]
         for rust, numba, label in cases:
             np.testing.assert_allclose(rust, numba, err_msg=label)
+
+    def test_gross_exposure_cash_contract_parity(self):
+        # The second argument is cash: asset_value / (asset_value + cash), 0 where the sum is 0
+        asset_value = np.array([[100.0, 0.0, 100.0, 150.0], [50.0, np.nan, 10.0, 100.0]])
+        cash = np.array([[100.0, 0.0, -100.0, -200.0], [np.nan, -10.0, 30.0, 300.0]])
+        expected = np.array([[0.5, 0.0, 0.0, -3.0], [np.nan, np.nan, 0.25, 0.25]])
+        np.testing.assert_array_equal(portfolio_dispatch.gross_exposure(asset_value, cash, engine="rust"), expected)
+        np.testing.assert_array_equal(portfolio_nb.gross_exposure_nb(asset_value, cash), expected)
 
     def test_get_entry_trades_parity(self):
         or_nb, _ = self._run_sim("numba")

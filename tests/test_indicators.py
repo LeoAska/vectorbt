@@ -3249,52 +3249,33 @@ class TestBasic:
         for original, snapshot in zip((high, low, close), before):
             np.testing.assert_array_equal(original, snapshot)
 
-    @pytest.mark.parametrize("dtype", [np.uint64, np.int64])
-    def test_ATR_large_integer_precision(self, dtype):
-        # Converting prices to float first would erase these one-unit movements.
-        top = int(np.iinfo(dtype).max)
-        prices = np.array([top - 3, top - 2, top - 3], dtype=dtype)
-        expected = np.array([0.0, 1.0, 1.0])
-        np.testing.assert_array_equal(
-            vbt.indicators.nb.true_range_nb(prices[:, None], prices[:, None], prices[:, None])[:, 0], expected
-        )
-        series = pd.Series(prices, index=pd.date_range("2024-01-01", periods=3), name="price")
-        result = vbt.ATR.run(series, series, series, window=1, ewm=False, engine="numba")
-        expected_series = pd.Series(expected, index=series.index, name=(1, False, "price"))
-        pd.testing.assert_series_equal(result.tr, expected_series)
-        pd.testing.assert_series_equal(result.atr, expected_series)
-
-    @pytest.mark.parametrize("start", [-(2**63), -(2**63) + 1, -1])
-    @pytest.mark.parametrize("reverse", [False, True])
-    def test_ATR_signed_boundary(self, start, reverse):
-        # Equal OHLC prices isolate an exact 2**63 gap, where signed abs can overflow.
-        prices = np.array([start, start + 2**63], dtype=np.int64)
-        if reverse:
-            prices = prices[::-1]
-        expected = np.array([0.0, float(2**63)])
+    @pytest.mark.parametrize(
+        "dtype,prices",
+        [
+            pytest.param(np.uint64, [2**64 - 4, 2**64 - 3, 2**64 - 4], id="uint64-unit-gap"),
+            pytest.param(np.int64, [2**63 - 4, 2**63 - 3, 2**63 - 4], id="int64-unit-gap"),
+            pytest.param(np.int64, [-(2**63), 0], id="min-to-zero"),
+            pytest.param(np.int64, [0, -(2**63)], id="zero-to-min"),
+            pytest.param(np.int64, [-(2**63) + 1, 1], id="negative-to-positive"),
+            pytest.param(np.int64, [1, -(2**63) + 1], id="positive-to-negative"),
+            pytest.param(np.int64, [-1, 2**63 - 1], id="negative-to-max"),
+            pytest.param(np.int64, [2**63 - 1, -1], id="max-to-negative"),
+            pytest.param(np.int8, [-(2**7), 2**7 - 1, -(2**7)], id="int8-full-span"),
+            pytest.param(np.int16, [-(2**15), 2**15 - 1, -(2**15)], id="int16-full-span"),
+            pytest.param(np.int32, [-(2**31), 2**31 - 1, -(2**31)], id="int32-full-span"),
+            pytest.param(np.int64, [-(2**63), 2**63 - 1, -(2**63)], id="int64-full-span"),
+        ],
+    )
+    def test_ATR_integer_precision(self, dtype, prices):
+        # Python integers preserve unit gaps and distances spanning the signed boundary.
+        expected = np.array([0.0] + [float(abs(b - a)) for a, b in zip(prices[:-1], prices[1:])])
+        prices = np.array(prices, dtype=dtype)
         arrays = (prices[:, None],) * 3
         np.testing.assert_array_equal(vbt.indicators.nb.true_range_nb(*arrays)[:, 0], expected)
-
-        # Integer auto fallback and the public indicator must retain the corrected distance.
-        series = pd.Series(prices, index=pd.date_range("2024-01-01", periods=2), name="price")
+        series = pd.Series(prices, index=pd.date_range("2024-01-01", periods=len(prices)), name="price")
         expected_series = pd.Series(expected, index=series.index, name=(1, False, "price"))
         for engine in ("numba", "auto"):
             np.testing.assert_array_equal(vbt.indicators.dispatch.true_range(*arrays, engine=engine)[:, 0], expected)
-            result = vbt.ATR.run(series, series, series, window=1, ewm=False, engine=engine)
-            pd.testing.assert_series_equal(result.tr, expected_series)
-            pd.testing.assert_series_equal(result.atr, expected_series)
-
-    @pytest.mark.parametrize("dtype", [np.int8, np.int16, np.int32, np.int64])
-    def test_ATR_signed_full_span(self, dtype):
-        # The previous-close distance can exceed the largest signed value in either direction.
-        bottom, top = int(np.iinfo(dtype).min), int(np.iinfo(dtype).max)
-        prices = np.array([bottom, top, bottom], dtype=dtype)
-        expected = np.array([0.0, float(top - bottom), float(top - bottom)])
-        arrays = (prices[:, None],) * 3
-        np.testing.assert_array_equal(vbt.indicators.nb.true_range_nb(*arrays)[:, 0], expected)
-        series = pd.Series(prices, name="price")
-        expected_series = pd.Series(expected, name=(1, False, "price"))
-        for engine in ("numba", "auto"):
             result = vbt.ATR.run(series, series, series, window=1, ewm=False, engine=engine)
             pd.testing.assert_series_equal(result.tr, expected_series)
             pd.testing.assert_series_equal(result.atr, expected_series)
@@ -3307,33 +3288,18 @@ class TestBasic:
         assert vbt.indicators.nb._true_range_distance_nb(a, b) == expected
         assert vbt.indicators.nb._true_range_distance_nb(b, a) == expected
 
-    def test_ATR_signed_boundary_unoptimized(self, tmp_path):
-        # A fresh cache and subprocess prevent default-optimized code from masking signed overflow.
+    def test_ATR_integer_precision_unoptimized(self, tmp_path):
+        # Reuse the precision cases in a fresh process/cache so optimization cannot mask overflow.
         script = """
-import numpy as np
-import pandas as pd
-import vectorbt as vbt
+import sys
+import pytest
 from numba import config
 
 assert config.OPT == 0
-for endpoints in ((-(2**63), 0), (-(2**63) + 1, 1), (-1, 2**63 - 1), (-(2**63), 2**63 - 1, -(2**63))):
-    for reverse in (False, True):
-        prices = np.array(endpoints, dtype=np.int64)
-        if reverse:
-            prices = prices[::-1]
-        expected = np.array([0.0] + [float(abs(int(b) - int(a))) for a, b in zip(prices[:-1], prices[1:])])
-        arrays = (prices[:, None],) * 3
-        np.testing.assert_array_equal(vbt.indicators.nb.true_range_nb(*arrays)[:, 0], expected)
-        series = pd.Series(prices, name="price")
-        expected_series = pd.Series(expected, name=(1, False, "price"))
-        for engine in ("numba", "auto"):
-            np.testing.assert_array_equal(vbt.indicators.dispatch.true_range(*arrays, engine=engine)[:, 0], expected)
-            result = vbt.ATR.run(series, series, series, window=1, ewm=False, engine=engine)
-            pd.testing.assert_series_equal(result.tr, expected_series)
-            pd.testing.assert_series_equal(result.atr, expected_series)
+raise SystemExit(pytest.main(sys.argv[1:]))
 """
         completed = subprocess.run(
-            [sys.executable, "-c", script],
+            [sys.executable, "-c", script, f"{__file__}::TestBasic::test_ATR_integer_precision", "-q"],
             env={**os.environ, "NUMBA_OPT": "0", "NUMBA_CACHE_DIR": str(tmp_path)},
             capture_output=True,
             text=True,
@@ -3341,18 +3307,45 @@ for endpoints in ((-(2**63), 0), (-(2**63) + 1, 1), (-1, 2**63 - 1), (-(2**63), 
         assert completed.returncode == 0, completed.stdout + completed.stderr
 
     @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-    def test_true_range_floating_controls(self, dtype):
+    @pytest.mark.parametrize("order", ["C", "F", "strided"])
+    def test_true_range_floating_controls(self, dtype, order):
+        def as_matrix(values):
+            array = np.array(np.column_stack([values, values * 2]), dtype=dtype, order="F" if order == "F" else "C")
+            return np.repeat(array, 2, axis=0)[::2] if order == "strided" else array
+
         # A missing previous close leaves the finite high-low range usable, as before.
-        high = np.array([np.nan, 11, 12, 13, np.inf], dtype=dtype)[:, None]
-        low = np.array([0, 9, 10, 11, 11], dtype=dtype)[:, None]
-        close = np.array([5, np.nan, 11, 12, 12], dtype=dtype)[:, None]
+        high = as_matrix(np.array([np.nan, 11, 12, 13, np.inf], dtype=dtype))
+        low = as_matrix(np.array([0, 9, 10, 11, 11], dtype=dtype))
+        close = as_matrix(np.array([5, np.nan, 11, 12, 12], dtype=dtype))
         np.testing.assert_array_equal(
-            vbt.indicators.nb.true_range_nb(high, low, close)[:, 0], [np.nan, 6.0, 2.0, 2.0, np.inf]
+            vbt.indicators.nb.true_range_nb(high, low, close),
+            np.array([np.nan, 6.0, 2.0, 2.0, np.inf])[:, None] * [1, 2],
         )
         # Retain subtraction in the input floating dtype, including float32 rounding.
-        prices = np.array([1e8, 1.0], dtype=dtype)[:, None]
+        prices = as_matrix(np.array([1e8, 1.0], dtype=dtype))
         expected = 1e8 if dtype == np.float32 else 99999999.0
-        np.testing.assert_array_equal(vbt.indicators.nb.true_range_nb(prices, prices, prices)[:, 0], [0.0, expected])
+        np.testing.assert_array_equal(
+            vbt.indicators.nb.true_range_nb(prices, prices, prices), np.array([0.0, expected])[:, None] * [1, 2]
+        )
+
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int64, np.uint64])
+    @pytest.mark.parametrize("order", ["F", "strided"])
+    @pytest.mark.parametrize("length", [256, 257, 258, 514])
+    @pytest.mark.parametrize("width", [4, 16])
+    def test_true_range_column_blocks(self, dtype, order, length, width):
+        rng = np.random.default_rng(808)
+        close = 1000.0 + np.cumsum(rng.integers(-5, 6, size=(length, width)), axis=0)
+        close[257:] += 100.0
+        close[513:] -= 100.0
+        arrays = [np.array(a, dtype=dtype, order="F") for a in (close + 1, close - 1, close)]
+        if order == "strided":
+            arrays = [np.repeat(a, 2, axis=0)[::2] for a in arrays]
+        # These small integer-valued prices have exact float64 distances for every input dtype.
+        high, low, close = [a.astype(np.float64) for a in arrays]
+        expected = high - low
+        expected[1:] = np.maximum(expected[1:], np.maximum(np.abs(high[1:] - close[:-1]), np.abs(low[1:] - close[:-1])))
+        # Price gaps at the block boundaries must still use the preceding row's close.
+        np.testing.assert_array_equal(vbt.indicators.nb.true_range_nb(*arrays), expected)
 
     @pytest.mark.parametrize("dtype", [np.uint64, np.float64])
     @pytest.mark.parametrize("length", [0, 1])
@@ -3403,3 +3396,73 @@ for endpoints in ((-(2**63), 0), (-(2**63) + 1, 1), (-1, 2**63 - 1), (-(2**63), 
         np.testing.assert_array_equal(vbt.indicators.nb.obv_custom_nb(close, volume), expected)
         # Integers remain on Numba's precision-preserving path under automatic engine selection.
         np.testing.assert_array_equal(vbt.indicators.dispatch.obv_custom(close, volume, engine="auto"), expected)
+
+    @pytest.mark.parametrize(
+        "dtype", [np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32, np.uint64]
+    )
+    def test_OBV_integer_volume(self, dtype):
+        # A decline must subtract unsigned counts, and a flat bar must contribute zero.
+        close = pd.Series([100, 90, 90, 110, 90], name="price")
+        volume = pd.Series([10, 20, 25, 30, 40], dtype=dtype, name="price")
+        expected_dtype = np.promote_types(np.dtype(dtype), np.dtype(int))
+        expected = pd.Series([10, -10, -10, 20, -20], dtype=expected_dtype, name="price")
+        close_before, volume_before = close.copy(), volume.copy()
+        actual = vbt.indicators.nb.obv_custom_nb(close.to_numpy()[:, None], volume.to_numpy()[:, None])
+        np.testing.assert_array_equal(actual[:, 0], expected.to_numpy())
+        assert actual.dtype == expected_dtype
+        obj = vbt.OBV.run(close, volume, engine="numba")
+        pd.testing.assert_series_equal(obj.obv, expected)
+        # Wrong signed contributions previously hid the first negative crossing.
+        pd.testing.assert_series_equal(
+            obj.obv_crossed_below(0.0), pd.Series([False, True, False, False, True], name="price")
+        )
+        pd.testing.assert_series_equal(close, close_before)
+        pd.testing.assert_series_equal(volume, volume_before)
+
+    @pytest.mark.parametrize(
+        "dtype,offset",
+        [
+            (np.int64, 2**53 - 1),
+            (np.int64, -(2**63)),
+            (np.int64, 2**63 - 4),
+            (np.uint64, 2**63),
+            (np.uint64, 2**64 - 4),
+        ],
+    )
+    def test_OBV_integer_price_direction(self, dtype, offset):
+        # Keep adjacent integer prices distinct before the down/flat comparison.
+        close = pd.Series([offset + 2, offset + 1, offset + 1, offset + 3], dtype=dtype, name="price")
+        volume = pd.Series([10, 20, 30, 40], name="price")
+        expected = pd.Series([10, -10, -10, 30], name="price")
+        np.testing.assert_array_equal(
+            vbt.indicators.nb.obv_custom_nb(close.to_numpy()[:, None], volume.to_numpy()[:, None])[:, 0], expected
+        )
+        pd.testing.assert_series_equal(vbt.OBV.run(close, volume, engine="numba").obv, expected)
+
+    @pytest.mark.parametrize(
+        "dtype", [np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32, np.uint64]
+    )
+    def test_OBV_integer_volume_boundaries(self, dtype):
+        # Equal large contributions cancel before adding one; flat volume must still be ignored.
+        limit = int(np.iinfo(dtype).max)
+        close = np.array([2, 1, 2, 2])[:, None]
+        volume = np.array([limit, limit, 1, limit], dtype=dtype)[:, None]
+        expected_dtype = np.promote_types(np.dtype(dtype), np.dtype(int))
+        actual = vbt.indicators.nb.obv_custom_nb(close, volume)
+        assert actual.dtype == expected_dtype
+        np.testing.assert_array_equal(actual[:, 0], np.array([limit, 0, 1, 1], dtype=expected_dtype))
+
+    def test_OBV_float32_accumulation(self):
+        # Promoting integer contributions must not change native float32 accumulation.
+        close = np.array([1, 2, 3], dtype=np.float32)[:, None]
+        volume = np.array([2**24, 1, 1], dtype=np.float32)[:, None]
+        expected = vbt.generic.nb.nancumsum_nb(volume)
+        np.testing.assert_array_equal(vbt.indicators.nb.obv_custom_nb(close, volume), expected)
+
+    def test_OBV_boolean_volume(self):
+        # Boolean volumes already represent zero/one counts on the native path.
+        close = np.array([2, 1, 3])[:, None]
+        volume = np.ones(close.shape, dtype=bool)
+        actual = vbt.indicators.nb.obv_custom_nb(close, volume)
+        np.testing.assert_array_equal(actual[:, 0], [1, 0, 1])
+        assert actual.dtype == np.dtype(np.int64)

@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 
 import numpy as np
 import pandas as pd
@@ -75,6 +76,74 @@ class MyData(vbt.Data):
 
 
 class TestData:
+    def test_config(self, tmp_path):
+        data = MyData.download([0, 1], shape=(5, 3), columns=["feat0", "feat1", "feat2"])
+        assert MyData.loads(data.dumps()) == data
+        data.save(tmp_path / "data")
+        assert MyData.load(tmp_path / "data") == data
+
+    @pytest.mark.parametrize("as_frame", [False, True])
+    def test_from_data(self, as_frame):
+        source = pd.Series([1.0, 2.0], index=pd.Index(["x", "y"], name="time"), name="close")
+        if as_frame:
+            source = source.to_frame()
+
+        # In-memory construction needs no provider request arguments and preserves the public data.
+        data = vbt.Data.from_data({"A": source})
+        assert data.download_kwargs == {}
+        assert data.config["download_kwargs"] == {}
+        assert data.symbols == ["A"]
+        assert data.wrapper.ndim == source.ndim
+        pd.testing.assert_index_equal(data.wrapper.index, source.index)
+        if as_frame:
+            pd.testing.assert_frame_equal(data.get(), source)
+            pd.testing.assert_index_equal(data.wrapper.columns, source.columns)
+        else:
+            pd.testing.assert_series_equal(data.get(), source)
+            pd.testing.assert_index_equal(data.wrapper.columns, pd.Index(["close"]))
+
+    def test_from_data_fresh_download_kwargs(self):
+        first = vbt.Data.from_data({"A": pd.Series([1.0])})
+        second = vbt.Data.from_data({"A": pd.Series([2.0])})
+        # A later edit to one object's request state must not affect another default-constructed object.
+        first.download_kwargs["period"] = "1d"
+        assert second.download_kwargs == {}
+
+    @pytest.mark.parametrize("download_kwargs", [{}, {"period": "1d"}, None])
+    def test_from_data_explicit_download_kwargs(self, download_kwargs):
+        source = pd.Series([1.0], name="close")
+        data = vbt.Data.from_data({"A": source}, download_kwargs=download_kwargs)
+        # Keep explicit values, including None, exactly as the existing constructor forwards them.
+        assert data.download_kwargs is download_kwargs
+        pd.testing.assert_series_equal(data.get(), source)
+
+    def test_from_data_configured_defaults(self, monkeypatch):
+        monkeypatch.setitem(vbt.settings.data, "tz_localize", "UTC")
+        monkeypatch.setitem(vbt.settings.data, "tz_convert", "Europe/Berlin")
+        monkeypatch.setitem(vbt.settings.data, "missing_index", "drop")
+        monkeypatch.setitem(vbt.settings.data, "missing_columns", "drop")
+        index = pd.date_range("2020-01-01", periods=3, name="time")
+        source = {
+            "A": pd.DataFrame({"open": [1.0, 2.0], "close": [10.0, 20.0]}, index=index[:2]),
+            "B": pd.DataFrame({"close": [21.0, 31.0], "volume": [200.0, 300.0]}, index=index[1:]),
+        }
+
+        # Both axes intersect at one timestamp/column; timezone conversion must still use settings.
+        with pytest.warns(UserWarning, match="mismatching"):
+            data = vbt.Data.from_data(source)
+        expected_index = pd.DatetimeIndex(["2020-01-02"], tz="UTC", name="time").tz_convert(
+            to_timezone("Europe/Berlin")
+        )
+        expected = pd.DataFrame(
+            {"A": [20.0], "B": [21.0]}, index=expected_index, columns=pd.Index(["A", "B"], name="symbol")
+        )
+        pd.testing.assert_frame_equal(data.get("close"), expected)
+        assert data.get("close").index.tz == expected_index.tz
+        assert data.missing_index == data.missing_columns == "drop"
+        assert data.tz_localize == "UTC"
+        assert data.tz_convert == "Europe/Berlin"
+        assert data.download_kwargs == {}
+
     @pytest.mark.parametrize("name", ["foo", None])
     @pytest.mark.parametrize("missing", ["nan", "drop", "raise"])
     @pytest.mark.parametrize("from_data", [False, True])
@@ -157,125 +226,7 @@ class TestData:
         pd.testing.assert_frame_equal(
             data.data["A"], pd.DataFrame({"bar": [np.nan, np.nan], "foo": [10.0, 20.0]})[columns]
         )
-        pd.testing.assert_frame_equal(
-            data.data["B"], pd.DataFrame({"bar": [30.0, 40.0], "foo": [50.0, 60.0]})[columns]
-        )
-
-    @pytest.mark.parametrize("name", ["foo", None])
-    @pytest.mark.parametrize("as_frame", [False, True])
-    def test_update_named_series_column_alignment(self, name, as_frame):
-        updates = {
-            "A": pd.Series([10.0, 20.0], index=[1, 2], name=name),
-            "B": pd.Series([30.0, 40.0], index=[1, 2], name="bar"),
-        }
-        if as_frame:
-            # An explicit None frame column differs from the native unnamed-Series column 0.
-            updates = {symbol: pd.DataFrame({v.name: v.to_numpy()}, index=v.index) for symbol, v in updates.items()}
-
-        class UpdatingData(vbt.Data):
-            def update_symbol(self, symbol, **kwargs):
-                return updates[symbol]
-
-        data = UpdatingData.from_data(
-            {"A": pd.Series([1.0, 2.0], name=name), "B": pd.Series([3.0, 4.0], name=name)},
-            missing_columns="nan",
-        )
-        with pytest.warns(UserWarning, match="Symbols have mismatching columns"):
-            updated = data.update()
-        # Updates retain the original feature schema: A's feature survives and B's absent feature becomes NaN.
-        pd.testing.assert_series_equal(updated.data["A"], pd.Series([1.0, 10.0, 20.0], name=name))
-        pd.testing.assert_series_equal(updated.data["B"], pd.Series([3.0, np.nan, np.nan], name=name))
-        assert updated.wrapper.ndim == 1
-
-    @pytest.mark.parametrize(
-        "columns, expected",
-        [
-            (pd.Index([None, 0], dtype=object), 10.0),
-            (pd.Index([0]), 99.0),
-            (pd.MultiIndex.from_tuples([(0, "feature")]), None),
-        ],
-    )
-    def test_update_unnamed_series_frame_columns(self, columns, expected):
-        class UpdatingData(vbt.Data):
-            def update_symbol(self, symbol, **kwargs):
-                values = [[10.0, 99.0]] if len(columns) == 2 else [[99.0]]
-                return pd.DataFrame(values, index=[1], columns=columns)
-
-        data = UpdatingData.from_data({"A": pd.Series([1.0, 2.0])})
-        # Prefer an actual None label, otherwise use exact column 0 rather than a MultiIndex prefix.
-        if expected is None:
-            with pytest.raises(KeyError):
-                data.update()
-        else:
-            pd.testing.assert_series_equal(data.update().data["A"], pd.Series([1.0, expected]))
-
-    @pytest.mark.parametrize("as_frame", [False, True])
-    def test_from_data(self, as_frame):
-        source = pd.Series([1.0, 2.0], index=pd.Index(["x", "y"], name="time"), name="close")
-        if as_frame:
-            source = source.to_frame()
-
-        # In-memory construction needs no provider request arguments and preserves the public data.
-        data = vbt.Data.from_data({"A": source})
-        assert data.download_kwargs == {}
-        assert data.config["download_kwargs"] == {}
-        assert data.symbols == ["A"]
-        assert data.wrapper.ndim == source.ndim
-        pd.testing.assert_index_equal(data.wrapper.index, source.index)
-        if as_frame:
-            pd.testing.assert_frame_equal(data.get(), source)
-            pd.testing.assert_index_equal(data.wrapper.columns, source.columns)
-        else:
-            pd.testing.assert_series_equal(data.get(), source)
-            pd.testing.assert_index_equal(data.wrapper.columns, pd.Index(["close"]))
-
-    def test_from_data_fresh_download_kwargs(self):
-        first = vbt.Data.from_data({"A": pd.Series([1.0])})
-        second = vbt.Data.from_data({"A": pd.Series([2.0])})
-        # A later edit to one object's request state must not affect another default-constructed object.
-        first.download_kwargs["period"] = "1d"
-        assert second.download_kwargs == {}
-
-    @pytest.mark.parametrize("download_kwargs", [{}, {"period": "1d"}, None])
-    def test_from_data_explicit_download_kwargs(self, download_kwargs):
-        source = pd.Series([1.0], name="close")
-        data = vbt.Data.from_data({"A": source}, download_kwargs=download_kwargs)
-        # Keep explicit values, including None, exactly as the existing constructor forwards them.
-        assert data.download_kwargs is download_kwargs
-        pd.testing.assert_series_equal(data.get(), source)
-
-    def test_from_data_configured_defaults(self, monkeypatch):
-        monkeypatch.setitem(vbt.settings.data, "tz_localize", "UTC")
-        monkeypatch.setitem(vbt.settings.data, "tz_convert", "Europe/Berlin")
-        monkeypatch.setitem(vbt.settings.data, "missing_index", "drop")
-        monkeypatch.setitem(vbt.settings.data, "missing_columns", "drop")
-        index = pd.date_range("2020-01-01", periods=3, name="time")
-        source = {
-            "A": pd.DataFrame({"open": [1.0, 2.0], "close": [10.0, 20.0]}, index=index[:2]),
-            "B": pd.DataFrame({"close": [21.0, 31.0], "volume": [200.0, 300.0]}, index=index[1:]),
-        }
-
-        # Both axes intersect at one timestamp/column; timezone conversion must still use settings.
-        with pytest.warns(UserWarning, match="mismatching"):
-            data = vbt.Data.from_data(source)
-        expected_index = pd.DatetimeIndex(["2020-01-02"], tz="UTC", name="time").tz_convert(
-            to_timezone("Europe/Berlin")
-        )
-        expected = pd.DataFrame(
-            {"A": [20.0], "B": [21.0]}, index=expected_index, columns=pd.Index(["A", "B"], name="symbol")
-        )
-        pd.testing.assert_frame_equal(data.get("close"), expected)
-        assert data.get("close").index.tz == expected_index.tz
-        assert data.missing_index == data.missing_columns == "drop"
-        assert data.tz_localize == "UTC"
-        assert data.tz_convert == "Europe/Berlin"
-        assert data.download_kwargs == {}
-
-    def test_config(self, tmp_path):
-        data = MyData.download([0, 1], shape=(5, 3), columns=["feat0", "feat1", "feat2"])
-        assert MyData.loads(data.dumps()) == data
-        data.save(tmp_path / "data")
-        assert MyData.load(tmp_path / "data") == data
+        pd.testing.assert_frame_equal(data.data["B"], pd.DataFrame({"bar": [30.0, 40.0], "foo": [50.0, 60.0]})[columns])
 
     def test_download(self):
         pd.testing.assert_series_equal(
@@ -535,6 +486,54 @@ class TestData:
                 missing_index="nan",
                 missing_columns="test",
             )
+
+    @pytest.mark.parametrize("name", ["foo", None])
+    @pytest.mark.parametrize("as_frame", [False, True])
+    def test_update_named_series_column_alignment(self, name, as_frame):
+        updates = {
+            "A": pd.Series([10.0, 20.0], index=[1, 2], name=name),
+            "B": pd.Series([30.0, 40.0], index=[1, 2], name="bar"),
+        }
+        if as_frame:
+            # An explicit None frame column differs from the native unnamed-Series column 0.
+            updates = {symbol: pd.DataFrame({v.name: v.to_numpy()}, index=v.index) for symbol, v in updates.items()}
+
+        class UpdatingData(vbt.Data):
+            def update_symbol(self, symbol, **kwargs):
+                return updates[symbol]
+
+        data = UpdatingData.from_data(
+            {"A": pd.Series([1.0, 2.0], name=name), "B": pd.Series([3.0, 4.0], name=name)},
+            missing_columns="nan",
+        )
+        with pytest.warns(UserWarning, match="Symbols have mismatching columns"):
+            updated = data.update()
+        # Updates retain the original feature schema: A's feature survives and B's absent feature becomes NaN.
+        pd.testing.assert_series_equal(updated.data["A"], pd.Series([1.0, 10.0, 20.0], name=name))
+        pd.testing.assert_series_equal(updated.data["B"], pd.Series([3.0, np.nan, np.nan], name=name))
+        assert updated.wrapper.ndim == 1
+
+    @pytest.mark.parametrize(
+        "columns, expected",
+        [
+            (pd.Index([None, 0], dtype=object), 10.0),
+            (pd.Index([0]), 99.0),
+            (pd.MultiIndex.from_tuples([(0, "feature")]), None),
+        ],
+    )
+    def test_update_unnamed_series_frame_columns(self, columns, expected):
+        class UpdatingData(vbt.Data):
+            def update_symbol(self, symbol, **kwargs):
+                values = [[10.0, 99.0]] if len(columns) == 2 else [[99.0]]
+                return pd.DataFrame(values, index=[1], columns=columns)
+
+        data = UpdatingData.from_data({"A": pd.Series([1.0, 2.0])})
+        # Prefer an actual None label, otherwise use exact column 0 rather than a MultiIndex prefix.
+        if expected is None:
+            with pytest.raises(KeyError):
+                data.update()
+        else:
+            pd.testing.assert_series_equal(data.update().data["A"], pd.Series([1.0, expected]))
 
     def test_update(self):
         pd.testing.assert_series_equal(
@@ -873,6 +872,93 @@ class TestData:
             ),
         )
 
+    @pytest.mark.parametrize("as_frame", [False, True])
+    @pytest.mark.parametrize(
+        "values,dtype,expected_dtype",
+        [
+            ([1704067200000000001, 1704067200000000003], "int64", "int64"),
+            ([2**64 - 3, 2**64 - 1], "uint64", "uint64"),
+            ([1, 2], "int16", "int16"),
+            ([1.5, np.nan], "float32", "float32"),
+            ([1.5, np.nan], "float64", "float64"),
+            ([np.nan, np.nan], "float64", "float64"),
+            ([True, False], "bool", "bool"),
+            ([2**53 + 1, 2**53 + 3], object, "int64"),
+            (["a", pd.NA], "string", "string"),
+            ([2**53 + 1, pd.NA], "Int64", "Int64"),
+            ([True, pd.NA], "boolean", "boolean"),
+            ([pd.Timestamp("2024-01-01"), pd.NaT], "datetime64[ns]", "datetime64[ns]"),
+            ([pd.Timestamp("2024-01-01", tz="UTC"), pd.NaT], "datetime64[ns, UTC]", "datetime64[ns, UTC]"),
+            ([pd.Timedelta(1, "ns"), pd.NaT], "timedelta64[ns]", "timedelta64[ns]"),
+            (["a", "b"], "category", "category"),
+            ([], "int64", "int64"),
+        ],
+    )
+    def test_concat_single_symbol_values(self, values, dtype, expected_dtype, as_frame):
+        # Derive the expected values independently, including the retained object inference.
+        index = pd.Index(["tick1", "tick2"][: len(values)], name="tick")
+        source = pd.Series(values, index=index, name="feature", dtype=dtype)
+        data = vbt.Data.from_data({"A": source.to_frame() if as_frame else source})
+        result = data.concat()["feature"]
+        expected = pd.Series(values, index=index, name="A", dtype=expected_dtype)
+        assert result.dtype == expected.dtype
+        pd.testing.assert_series_equal(result, expected, check_exact=True)
+        pd.testing.assert_series_equal(source, pd.Series(values, index=index, name="feature", dtype=dtype))
+
+    @pytest.mark.parametrize("as_frame", [False, True])
+    @pytest.mark.parametrize("infer_string", [False, True])
+    def test_concat_single_symbol_inference(self, as_frame, infer_string):
+        # Preserve pandas' final object inference under either supported string-inference setting.
+        with pd.option_context("future.infer_string", infer_string):
+            source = pd.Series(["a", None], name="feature", dtype=object)
+            data = vbt.Data.from_data({"A": source.to_frame() if as_frame else source})
+            result = data.concat()["feature"]
+            expected = pd.Series(["a", None], name="A", dtype="str" if infer_string else object)
+            assert result.dtype == expected.dtype
+            pd.testing.assert_series_equal(result, expected)
+
+    @pytest.mark.parametrize("as_frame", [False, True])
+    @pytest.mark.parametrize("symbol,feature", [(None, "id"), (("venue", "A"), ("feed", "id")), ("A", None)])
+    def test_concat_single_symbol_labels(self, symbol, feature, as_frame):
+        # An explicit None symbol must replace the feature name, rather than inherit it.
+        index = pd.MultiIndex.from_tuples([("day1", 1), ("day1", 2)], names=["day", "tick"])
+        source = pd.Series([3, 4], index=index, name=feature)
+        data = vbt.Data.from_data({symbol: source.to_frame(name=feature) if as_frame else source})
+        result = data.concat(level_name="instrument")
+        assert list(result) == [feature]
+        pd.testing.assert_series_equal(result[feature], pd.Series([3, 4], index=index, name=symbol))
+
+    @pytest.mark.parametrize("as_frame", [False, True])
+    @pytest.mark.parametrize("dtype", ["int64", "Int64"])
+    def test_concat_single_symbol_ownership(self, as_frame, dtype):
+        source = pd.Series([2**53 + 1, 2**53 + 3], name="id", dtype=dtype)
+        data = vbt.Data.from_data({"A": source.to_frame() if as_frame else source})
+        result = data.concat()["id"]
+        stored = data.data["A"]["id"] if as_frame else data.data["A"]
+
+        # Array-level writes also detect shared buffers that pandas copy-on-write could hide.
+        result.array[0] = 7
+        pd.testing.assert_series_equal(stored, pd.Series([2**53 + 1, 2**53 + 3], name="id", dtype=dtype))
+        stored.array[1] = 9
+        pd.testing.assert_series_equal(result, pd.Series([7, 2**53 + 3], name="A", dtype=dtype))
+
+    @pytest.mark.parametrize("as_frame", [False, True])
+    def test_concat_single_symbol_export(self, as_frame):
+        # Neighboring nanosecond timestamps must remain distinct in an actual CSV export.
+        index = pd.Index(["tick1", "tick2"], name="tick")
+        source = pd.Series([1704067200000000001, 1704067200000000003], index=index, name="EventTime")
+        payload = source.to_frame() if as_frame else source
+        data = vbt.Data.from_data({"A": payload})
+        result = data.concat()["EventTime"]
+        assert [int(value) for value in result] == [1704067200000000001, 1704067200000000003]
+        assert result.nunique() == 2
+        # Keep the exact CSV oracle independent of the platform's default line ending.
+        assert result.to_csv(lineterminator="\n") == "tick,A\ntick1,1704067200000000001\ntick2,1704067200000000003\n"
+        if as_frame:
+            pd.testing.assert_frame_equal(data.get(), payload)
+        else:
+            pd.testing.assert_series_equal(data.get(), payload)
+
     def test_concat(self):
         index = pd.DatetimeIndex(
             [
@@ -1187,6 +1273,180 @@ class TestData:
         assert stats_df.shape == (3, 6)
         pd.testing.assert_index_equal(stats_df.index, data.wrapper.columns)
         pd.testing.assert_index_equal(stats_df.columns, stats_index)
+
+
+# ############# custom.py ############# #
+
+binance_end = pd.Timestamp("2021-01-02", tz="UTC")
+binance_start_ms = 1609459200000  # 2021-01-01 00:00 UTC
+
+
+def binance_klines(n, start_ms=binance_start_ms, price=100.0):
+    """Build 1-minute kline rows shaped like python-binance responses."""
+    rows = []
+    for i in range(n):
+        open_time = start_ms + i * 60_000
+        p = price + i
+        rows.append(
+            [
+                open_time,
+                str(p),
+                str(p + 2),
+                str(p - 1),
+                str(p + 1),
+                "1.5",
+                open_time + 59_999,
+                str(p * 1.5),
+                10 + i,
+                "0.75",
+                str(p * 0.75),
+                "0",
+            ]
+        )
+    return rows
+
+
+class FakeBinanceClient:
+    """Serve in-memory klines per client method and record each request."""
+
+    def __init__(self, **rows_by_method):
+        self.rows_by_method = rows_by_method
+        self.calls = []
+
+    def _serve(self, method, symbol, interval, limit, startTime, endTime=None):
+        self.calls.append((method, dict(interval=interval, limit=limit, startTime=startTime, endTime=endTime)))
+        rows = [
+            row for row in self.rows_by_method[method] if row[0] >= startTime and (endTime is None or row[0] <= endTime)
+        ]
+        return [list(row) for row in rows[:limit]]
+
+    def get_klines(self, **params):
+        return self._serve("get_klines", **params)
+
+    def futures_klines(self, **params):
+        return self._serve("futures_klines", **params)
+
+
+class KlinesTypeStandIn(Enum):
+    """Same member names as `binance.enums.HistoricalKlinesType`, which is not a test dependency."""
+
+    SPOT = 1
+    FUTURES = 2
+    FUTURES_COIN = 3
+
+
+def download_binance_symbol(client, **kwargs):
+    kwargs = merge_dicts(dict(interval="1m", end=binance_end, limit=2, delay=None, show_progress=False), kwargs)
+    return vbt.BinanceData.download_symbol("BTCUSDT", client=client, **kwargs)
+
+
+class TestBinanceData:
+    def test_download_symbol_spot_default(self):
+        client = FakeBinanceClient(get_klines=binance_klines(3))
+        df = download_binance_symbol(client)
+        end_ms = int(binance_end.timestamp() * 1000)
+        # Without klines_type, requests stay on the spot endpoint with the same probe and pagination as before.
+        assert client.calls == [
+            ("get_klines", dict(interval="1m", limit=1, startTime=0, endTime=None)),
+            ("get_klines", dict(interval="1m", limit=2, startTime=binance_start_ms, endTime=end_ms)),
+            ("get_klines", dict(interval="1m", limit=2, startTime=binance_start_ms + 60_000, endTime=end_ms)),
+            ("get_klines", dict(interval="1m", limit=2, startTime=binance_start_ms + 120_000, endTime=end_ms)),
+        ]
+        assert list(df.columns) == [
+            "Open",
+            "High",
+            "Low",
+            "Close",
+            "Volume",
+            "Close time",
+            "Quote volume",
+            "Number of trades",
+            "Taker base volume",
+            "Taker quote volume",
+        ]
+        pd.testing.assert_index_equal(
+            df.index,
+            pd.to_datetime([binance_start_ms + i * 60_000 for i in range(3)], unit="ms", utc=True).rename("Open time"),
+        )
+        np.testing.assert_array_equal(df["Open"].values, np.array([100.0, 101.0, 102.0]))
+        np.testing.assert_array_equal(df["Number of trades"].values, np.array([10, 11, 12]))
+
+    @pytest.mark.parametrize(
+        "klines_type,method",
+        [
+            ("spot", "get_klines"),
+            ("futures", "futures_klines"),
+            ("FUTURES", "futures_klines"),
+            (KlinesTypeStandIn.SPOT, "get_klines"),
+            (KlinesTypeStandIn.FUTURES, "futures_klines"),
+        ],
+    )
+    def test_download_symbol_klines_type(self, klines_type, method):
+        rows = binance_klines(3)
+        spot_client = FakeBinanceClient(get_klines=rows)
+        spot_df = download_binance_symbol(spot_client)
+        client = FakeBinanceClient(get_klines=rows, futures_klines=rows)
+        df = download_binance_symbol(client, klines_type=klines_type)
+        # Every request, including the first-timestamp probe, goes to the selected market's endpoint.
+        assert [m for m, _ in client.calls] == [method] * len(spot_client.calls)
+        # Pagination and parsing are shared with the spot path.
+        assert [params for _, params in client.calls] == [params for _, params in spot_client.calls]
+        pd.testing.assert_frame_equal(df, spot_df)
+
+    def test_download_symbol_klines_type_probe(self):
+        # Futures history starting before the spot listing must not be cut at the spot listing date.
+        futures_rows = binance_klines(4, start_ms=binance_start_ms - 2 * 60_000, price=50.0)
+        client = FakeBinanceClient(get_klines=binance_klines(2), futures_klines=futures_rows)
+        df = download_binance_symbol(client, klines_type="futures")
+        assert df.index[0] == pd.Timestamp(futures_rows[0][0], unit="ms", tz="UTC")
+        np.testing.assert_array_equal(df["Open"].values, np.array([50.0, 51.0, 52.0, 53.0]))
+        assert {m for m, _ in client.calls} == {"futures_klines"}
+
+    @pytest.mark.parametrize("klines_type", ["margin", "futures_coin", KlinesTypeStandIn.FUTURES_COIN, 2])
+    def test_download_symbol_invalid_klines_type(self, klines_type):
+        client = FakeBinanceClient(get_klines=binance_klines(3))
+        with pytest.raises(ValueError, match="klines_type"):
+            download_binance_symbol(client, klines_type=klines_type)
+        assert client.calls == []
+
+    def test_update_keeps_klines_type(self):
+        rows = binance_klines(4)
+        client = FakeBinanceClient(futures_klines=rows[:3])
+        download_kwargs = dict(
+            client=client,
+            klines_type="futures",
+            interval="1m",
+            end=binance_end,
+            limit=2,
+            delay=None,
+            show_progress=False,
+        )
+        df = vbt.BinanceData.download_symbol("BTCUSDT", **download_kwargs)
+        data = vbt.BinanceData.from_data({"BTCUSDT": df}, download_kwargs=download_kwargs)
+        client.rows_by_method["futures_klines"] = rows
+        new_data = data.update()
+        # Updates reuse the stored klines_type instead of falling back to spot.
+        assert {m for m, _ in client.calls} == {"futures_klines"}
+        np.testing.assert_array_equal(new_data.get("Open").values, np.array([100.0, 101.0, 102.0, 103.0]))
+
+    def test_download_historical_klines_type(self):
+        enums = pytest.importorskip("binance.enums")
+        rows = binance_klines(4)
+        client = FakeBinanceClient(futures_klines=rows[:3])
+        data = vbt.BinanceData.download(
+            "BTCUSDT",
+            client=client,
+            klines_type=enums.HistoricalKlinesType.FUTURES,
+            interval="1m",
+            end=binance_end,
+            limit=2,
+            delay=None,
+            show_progress=False,
+        )
+        client.rows_by_method["futures_klines"] = rows
+        new_data = data.update()
+        assert {m for m, _ in client.calls} == {"futures_klines"}
+        np.testing.assert_array_equal(new_data.get("Open").values, np.array([100.0, 101.0, 102.0, 103.0]))
 
 
 # ############# updater.py ############# #

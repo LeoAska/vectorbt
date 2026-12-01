@@ -6,6 +6,7 @@ import pytest
 from numba import njit
 
 import vectorbt as vbt
+from tests.utils import make_index_representations
 from vectorbt.base import array_wrapper, column_grouper, combine_fns, index_fns, indexing, reshape_fns
 
 ray_available = True
@@ -1123,6 +1124,7 @@ class TestIndexFns:
         pd.testing.assert_index_equal(
             index_fns.rename_levels(i, {"i": "f"}), pd.Index([1, 2, 3], dtype="int64", name="f")
         )
+        assert i.name == "i"
         pd.testing.assert_index_equal(index_fns.rename_levels(i, {"a": "b"}, strict=False), i)
         with pytest.raises(Exception):
             _ = index_fns.rename_levels(i, {"a": "b"}, strict=True)
@@ -1192,6 +1194,82 @@ class TestIndexFns:
             pd.MultiIndex.from_tuples([(0, 1, 2), ("a", "b", "c")], names=["x", "y", "z"]),
         )
 
+    @pytest.mark.parametrize(
+        "source,target,expected",
+        [
+            ([3, 1, 2], [2, 3, 2, 1], [2, 0, 2, 1]),
+            ([7, 7, 2**62], [2**62, 7], [2, 0]),
+            ([], [], []),
+        ],
+    )
+    def test_align_factorized_codes(self, source, target, expected):
+        np.testing.assert_array_equal(
+            index_fns._align_index_to(np.array(source, dtype=np.int64), np.array(target, dtype=np.int64)),
+            expected,
+        )
+
+    def test_align_index_to_missing_combination(self):
+        source = pd.MultiIndex.from_tuples([("a", 0), ("b", 1)], names=["asset", "window"])
+        target = pd.MultiIndex.from_tuples([("a", 1), ("b", 0)], names=source.names)
+        # Individual levels overlap, but neither complete key has a source position.
+        with pytest.raises(ValueError, match="Values in second index"):
+            index_fns.align_index_to(source, target)
+
+    @pytest.mark.parametrize("categorical", [False, True])
+    @pytest.mark.parametrize("missing", [False, True])
+    @pytest.mark.parametrize("permuted", [False, True])
+    def test_align_index_to_unused_levels(self, categorical, missing, permuted):
+        assets = ["A", "B", None] if missing else ["A", "B"]
+        source = pd.Index(assets, name="asset")
+        labels = assets + ["C"]
+        if categorical:
+            labels = pd.CategoricalIndex(labels, categories=["C", "B", "A"], ordered=True)
+        full = pd.MultiIndex.from_product([[1, 2], labels], names=["parameter", "asset"])
+        target = full[full.get_level_values("asset") != "C"]
+        expected = [0, 1, 2, 0, 1, 2] if missing else [0, 1, 0, 1]
+        if permuted:
+            target = target[::-1]
+            expected = expected[::-1]
+
+        # Filtering keeps C in the level pool, but only observed A/B/missing keys need alignment.
+        levels_before = [level.copy(deep=True) for level in target.levels]
+        codes_before = [code.copy() for code in target.codes]
+        np.testing.assert_array_equal(index_fns.align_index_to(source, target), expected)
+        for level, before in zip(target.levels, levels_before):
+            pd.testing.assert_index_equal(level, before)
+        for code, before in zip(target.codes, codes_before):
+            np.testing.assert_array_equal(code, before)
+
+    def test_align_index_to_observed_source_keys(self):
+        # Unused source labels cannot provide a position for an observed target key.
+        source = pd.MultiIndex(levels=[["A", "B", "C"], [1, 2, 3]], codes=[[0, 1], [0, 1]], names=["asset", "window"])
+        valid = pd.MultiIndex.from_tuples([("B", 2), ("A", 1), ("B", 2)], names=source.names)
+        np.testing.assert_array_equal(index_fns.align_index_to(source, valid), [1, 0, 1])
+        for target in [
+            pd.MultiIndex.from_tuples([("C", 3)], names=source.names),
+            pd.MultiIndex.from_tuples([("A", 2), ("B", 2)], names=source.names),
+        ]:
+            with pytest.raises(ValueError):
+                index_fns.align_index_to(source, target)
+
+    @pytest.mark.parametrize("compact", [False, True])
+    @pytest.mark.parametrize("missing", [False, True])
+    def test_align_index_to_empty_source(self, compact, missing):
+        source = pd.MultiIndex(levels=[["A"]], codes=[[]], names=["asset"])
+        target = pd.MultiIndex(levels=[["B"]], codes=[[-1] if missing else [0]], names=["asset"])
+        if compact:
+            source, target = source.remove_unused_levels(), target.remove_unused_levels()
+        # Neither an ordinary nor a missing target key has a position in an empty source.
+        with pytest.raises(ValueError):
+            index_fns.align_index_to(source, target)
+
+    def test_align_index_to_empty_target(self):
+        source = pd.Index(["A", "B"], name="asset")
+        target = pd.MultiIndex.from_product([[1, 2], ["A", "B", "C"]], names=["parameter", "asset"])[:0]
+        # An empty filtered target requests no keys, even though its level pools remain populated.
+        indexer = index_fns.align_index_to(source, target)
+        np.testing.assert_array_equal(np.arange(len(source))[indexer], [])
+
     def test_align_index_to(self):
         index1 = pd.Index(["c", "b", "a"], name="name1")
         assert index_fns.align_index_to(index1, index1) == pd.IndexSlice[:]
@@ -1251,16 +1329,7 @@ class TestIndexFns:
     @pytest.mark.parametrize("wrapped_first", [False, True])
     @pytest.mark.parametrize("representation", ["categorical", "one_level"])
     def test_align_indexes_equal_length_representations(self, kind, wrapped_first, representation):
-        if kind == "string":
-            keys = pd.Index(["A", "B", "C"], name="key")
-        elif kind == "datetime":
-            keys = pd.date_range("2020", periods=3, name="key")
-        else:
-            keys = pd.timedelta_range("0D", periods=3, name="key")
-        if representation == "categorical":
-            wrapped = pd.CategoricalIndex(keys, name="key")
-        else:
-            wrapped = pd.MultiIndex.from_arrays([keys])
+        keys, wrapped = make_index_representations(kind, representation)
         first, second = (wrapped, keys) if wrapped_first else (keys, wrapped)
         # Equivalent full keys must align in both caller orders without converting either axis.
         first_slice, second_slice = index_fns.align_indexes([first, second.take([2, 0, 1])])
@@ -1279,6 +1348,36 @@ class TestIndexFns:
         np.testing.assert_array_equal(indices[2], [5, 4, 3, 2, 1, 0])
         assert indices[3] == pd.IndexSlice[:]
         np.testing.assert_array_equal(indices[4], [5, 4, 3, 2, 1, 0])
+
+    @pytest.mark.parametrize("closed", ["left", "right", "both", "neither"])
+    @pytest.mark.parametrize("overlapping", [False, True])
+    def test_align_indexes_equal_length_intervals(self, closed, overlapping):
+        pairs = [(0, 2), (1, 3), (3, 5)] if overlapping else [(0, 1), (2, 3), (4, 5)]
+        first = pd.IntervalIndex.from_tuples(pairs, closed=closed, name="asset")
+        first_slice, second_slice = index_fns.align_indexes([first, first.take([2, 0, 1])])
+        assert first_slice == pd.IndexSlice[:]
+        # Interval indexers use containment rules; alignment must match complete interval keys.
+        np.testing.assert_array_equal(second_slice, [1, 2, 0])
+
+    def test_align_indexes_equal_length_missing_values(self):
+        first = pd.Index([None, "a", "b"], dtype=object, name="asset")
+        second = pd.Index(["b", np.nan, "a"], dtype=object, name="asset")
+        first_slice, second_slice = index_fns.align_indexes([first, second])
+        assert first_slice == pd.IndexSlice[:]
+        np.testing.assert_array_equal(second_slice, [1, 2, 0])
+
+        # Native normalization treats None and NaN as one key, making this source ambiguous.
+        first = pd.Index([None, np.nan, "a"], dtype=object, name="asset")
+        first_slice, second_slice = index_fns.align_indexes([first, first.take([2, 0, 1])])
+        assert first_slice == pd.IndexSlice[:]
+        assert second_slice == pd.IndexSlice[:]
+
+    def test_align_indexes_equal_length_mixed_dtypes(self):
+        first = pd.Index([0.0, 1.0, 2.0], name="asset")
+        second = pd.Index([2, 0, 1], name="asset")
+        first_slice, second_slice = index_fns.align_indexes([first, second])
+        assert first_slice == pd.IndexSlice[:]
+        np.testing.assert_array_equal(second_slice, [1, 2, 0])
 
     def test_pick_levels(self):
         index = index_fns.stack_indexes([multi_i, multi_c])
@@ -1840,16 +1939,7 @@ class TestReshapeFns:
     @pytest.mark.parametrize("representation", ["categorical", "one_level"])
     @pytest.mark.parametrize("axis_from", ["keep", "stack", 0])
     def test_broadcast_align_equal_length_representations(self, axis, kind, wrapped_first, representation, axis_from):
-        if kind == "string":
-            keys = pd.Index(["A", "B", "C"], name="key")
-        elif kind == "datetime":
-            keys = pd.date_range("2020", periods=3, name="key")
-        else:
-            keys = pd.timedelta_range("0D", periods=3, name="key")
-        if representation == "categorical":
-            wrapped = pd.CategoricalIndex(keys, name="key")
-        else:
-            wrapped = pd.MultiIndex.from_arrays([keys])
+        keys, wrapped = make_index_representations(kind, representation)
         left, right = (wrapped, keys) if wrapped_first else (keys, wrapped)
         first = pd.DataFrame(np.arange(9).reshape(3, 3)).set_axis(left, axis=axis)
         second = pd.DataFrame(np.arange(9, 18).reshape(3, 3)).set_axis(right, axis=axis).take([2, 0, 1], axis=axis)
@@ -2865,6 +2955,12 @@ class TestAccessors:
                 columns=pd.MultiIndex.from_tuples([("a7", "a8"), ("b7", "b8"), ("c7", "c8")], names=["c7", "c9"]),
             ),
         )
+        df = pd.DataFrame([[1, 2], [3, 4]], columns=pd.Index(["x", "y"], name="c"))
+        pd.testing.assert_frame_equal(
+            df.vbt.rename_levels({"c": "d"}),
+            pd.DataFrame([[1, 2], [3, 4]], columns=pd.Index(["x", "y"], name="d")),
+        )
+        assert df.columns.name == "c"
 
     def test_select_levels(self):
         pd.testing.assert_frame_equal(
@@ -2931,6 +3027,62 @@ class TestAccessors:
                 ),
             ),
         )
+
+    @pytest.mark.parametrize("axis", [0, 1])
+    @pytest.mark.parametrize("broadcast", [False, True])
+    @pytest.mark.parametrize("categorical_missing", [False, True])
+    def test_align_to_filtered_grid(self, axis, broadcast, categorical_missing):
+        source = pd.Index(["A", "B"], name="asset")
+        labels = ["A", "B", "C"]
+        if categorical_missing:
+            source = pd.Index(["A", "B", None], name="asset")
+            labels = pd.CategoricalIndex(["A", "B", None, "C"], categories=["C", "B", "A"], ordered=True)
+        full = pd.MultiIndex.from_product([[1, 2], labels], names=["parameter", "asset"])
+        target = full[[5, 2, 4, 1]] if categorical_missing else full[[4, 0, 3, 1]]
+        # Requests are B,missing,A,B or B,A,A,B, with unused C left behind by filtering.
+        values = [[10, 20, 30], [11, 22, 33]] if categorical_missing else [[10, 20], [11, 22]]
+        prices = pd.DataFrame(values, columns=source)
+        other = pd.DataFrame(np.zeros((2, 4), dtype=int), columns=target)
+        expected_values = (
+            [[20, 30, 10, 20], [22, 33, 11, 22]] if categorical_missing else [[20, 10, 10, 20], [22, 11, 11, 22]]
+        )
+        expected = pd.DataFrame(expected_values, columns=target)
+        if axis == 0:
+            prices, other, expected = prices.T, other.T, expected.T
+        prices_before, other_before = prices.copy(deep=True), other.copy(deep=True)
+
+        # Both public preparation paths must preserve the values and the complete target axes.
+        if broadcast:
+            kwargs = dict(align_index=axis == 0, align_columns=axis == 1)
+            kwargs["index_from" if axis == 0 else "columns_from"] = 1
+            result, aligned_other = reshape_fns.broadcast(prices, other, **kwargs)
+            pd.testing.assert_frame_equal(aligned_other, other_before)
+        else:
+            result = prices.vbt.align_to(other)
+        pd.testing.assert_frame_equal(result, expected)
+        pd.testing.assert_frame_equal(prices, prices_before)
+        pd.testing.assert_frame_equal(other, other_before)
+
+    @pytest.mark.parametrize("axis", [0, 1])
+    @pytest.mark.parametrize("empty", [False, True])
+    def test_align_to_missing_keys_from_empty_source(self, axis, empty):
+        source_axis = pd.MultiIndex(levels=[["A"]], codes=[[] if empty else [-1]], names=["asset"])
+        target_axis = pd.MultiIndex(levels=[["B"]], codes=[[-1, -1]], names=["asset"])
+        source = pd.DataFrame(np.empty((2, 0)) if empty else [[10], [20]], columns=source_axis)
+        target = pd.DataFrame([[7, 8], [9, 10]], columns=target_axis)
+        expected = pd.DataFrame([[10, 10], [20, 20]], columns=target_axis)
+        if axis == 0:
+            source, target, expected = source.T, target.T, expected.T
+        source_before, target_before = source.copy(deep=True), target.copy(deep=True)
+
+        # Missing keys can repeat a real source position; an empty source must reject them.
+        if empty:
+            with pytest.raises(ValueError):
+                source.vbt.align_to(target)
+        else:
+            pd.testing.assert_frame_equal(source.vbt.align_to(target), expected)
+        pd.testing.assert_frame_equal(source, source_before)
+        pd.testing.assert_frame_equal(target, target_before)
 
     def test_align_to(self):
         multi_c1 = pd.MultiIndex.from_arrays([["a8", "b8"]], names=["c8"])

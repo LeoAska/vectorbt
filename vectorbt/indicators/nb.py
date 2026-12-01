@@ -15,6 +15,9 @@ classes. These only accept NumPy arrays and other Numba-compatible types.
 
 import numpy as np
 from numba import njit
+from numba.core.types import Type
+from numba.extending import overload
+from numba.np.numpy_support import as_dtype
 
 from vectorbt import _typing as tp
 from vectorbt.generic import nb as generic_nb
@@ -253,7 +256,7 @@ def macd_apply_nb(
 
 
 @njit(cache=True)
-def _true_range_distance_nb(a, b):
+def _true_range_distance_nb(a: tp.Scalar, b: tp.Scalar) -> tp.Scalar:
     """Calculate a price distance without overflowing integer subtraction."""
     integer_types = (np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32)
     if isinstance(a, integer_types) and isinstance(b, integer_types):
@@ -261,24 +264,47 @@ def _true_range_distance_nb(a, b):
         unsigned_a = np.uint64(a) ^ np.uint64(1 << 63)
         unsigned_b = np.uint64(b) ^ np.uint64(1 << 63)
         return float(unsigned_a - unsigned_b) if unsigned_a >= unsigned_b else float(unsigned_b - unsigned_a)
-    return abs(a - b) if a >= b else abs(b - a)
+    if isinstance(a, np.uint64) or isinstance(b, np.uint64):
+        return abs(a - b) if a >= b else abs(b - a)
+    return abs(a - b)
+
+
+@njit(cache=True, inline="always")
+def _true_range_from_close_nb(high: tp.Scalar, low: tp.Scalar, prev_close: tp.Scalar) -> tp.Scalar:
+    """Calculate one true range while retaining integer distance precision."""
+    return max(high - low, _true_range_distance_nb(high, prev_close), _true_range_distance_nb(low, prev_close))
 
 
 @njit(cache=True)
 def true_range_nb(high: tp.Array2d, low: tp.Array2d, close: tp.Array2d) -> tp.Array2d:
     """Calculate true range."""
     tr = np.empty(high.shape, dtype=np.float64)
+    if tr.shape[0] == 0:
+        return tr
     for col in range(tr.shape[1]):
-        for i in range(tr.shape[0]):
-            tr1 = high[i, col] - low[i, col]
-            if i == 0:
-                tr[i, col] = tr1
-            else:
-                # Keep integer distances exact until the existing floating output conversion.
-                prev_close = close[i - 1, col]
-                tr2 = _true_range_distance_nb(high[i, col], prev_close)
-                tr3 = _true_range_distance_nb(low[i, col], prev_close)
-                tr[i, col] = max(tr1, tr2, tr3)
+        tr[0, col] = high[0, col] - low[0, col]
+    if tr.shape[1] == 1:
+        for i in range(1, tr.shape[0]):
+            tr[i, 0] = _true_range_from_close_nb(high[i, 0], low[i, 0], close[i - 1, 0])
+        return tr
+    if high.flags.c_contiguous and low.flags.c_contiguous and close.flags.c_contiguous:
+        # Traverse row-major prices across columns rather than rereading strided columns.
+        for i in range(1, tr.shape[0]):
+            for col in range(tr.shape[1]):
+                tr[i, col] = _true_range_from_close_nb(high[i, col], low[i, col], close[i - 1, col])
+        return tr
+    if tr.shape[1] < 8:
+        # Narrow output rows share cache lines, so a simple column traversal suffices.
+        for col in range(tr.shape[1]):
+            for i in range(1, tr.shape[0]):
+                tr[i, col] = _true_range_from_close_nb(high[i, col], low[i, col], close[i - 1, col])
+        return tr
+    # Keep column-major reads contiguous while reusing nearby output cache lines.
+    for row_start in range(1, tr.shape[0], 256):
+        row_end = min(row_start + 256, tr.shape[0])
+        for col in range(tr.shape[1]):
+            for i in range(row_start, row_end):
+                tr[i, col] = _true_range_from_close_nb(high[i, col], low[i, col], close[i - 1, col])
     return tr
 
 
@@ -318,6 +344,25 @@ def atr_apply_nb(
     return tr, cache_dict[h]
 
 
+def _prepare_obv_volume_nb(volume_ts):
+    """Copy volumes into the cumulative-sum dtype before applying contribution signs."""
+    nb_enabled = isinstance(volume_ts, Type)
+    dtype = as_dtype(volume_ts.dtype) if nb_enabled else volume_ts.dtype
+    if dtype.kind in "biu":
+        # Match nancumsum's output promotion before negation, including unsigned and Boolean volumes.
+        dtype = np.promote_types(dtype, int)
+
+    def impl(volume_ts):
+        return volume_ts.astype(dtype)
+
+    if not nb_enabled:
+        return impl(volume_ts)
+    return impl
+
+
+ol_prepare_obv_volume_nb = overload(_prepare_obv_volume_nb)(_prepare_obv_volume_nb)
+
+
 @njit(cache=True)
 def obv_custom_nb(close: tp.Array2d, volume_ts: tp.Array2d) -> tp.Array2d:
     """Custom calculation function for `vectorbt.indicators.basic.OBV`.
@@ -327,12 +372,14 @@ def obv_custom_nb(close: tp.Array2d, volume_ts: tp.Array2d) -> tp.Array2d:
 
     Compare each close with the immediately previous bar. A NaN close breaks
     the comparison chain, so the next finite close adds its full volume."""
-    obv = generic_nb.set_by_mask_mult_nb(volume_ts, close < generic_nb.fshift_nb(close, 1), -volume_ts)
-    # Flat finite closes contribute no volume. Compare original prices to retain integer precision;
-    # leave first-bar and non-finite behavior to the existing signed-volume/cumulative-sum rules.
+    obv = _prepare_obv_volume_nb(volume_ts)
+    # Compare original prices before a floating shift can erase integer direction.
+    # Keep the first bar and non-finite comparison-chain behavior unchanged.
     for col in range(close.shape[1]):
         for i in range(1, close.shape[0]):
-            if np.isfinite(close[i, col]) and close[i, col] == close[i - 1, col]:
+            if close[i, col] < close[i - 1, col]:
+                obv[i, col] = -obv[i, col]
+            elif np.isfinite(close[i, col]) and close[i, col] == close[i - 1, col]:
                 obv[i, col] = 0
     obv = generic_nb.nancumsum_nb(obv)
     return obv
